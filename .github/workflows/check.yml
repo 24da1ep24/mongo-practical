@@ -1,0 +1,105 @@
+name: Проверка практической работы
+
+on:
+  pull_request:
+    paths:
+      - "students/**"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mongo:
+        image: mongo:9
+        ports:
+          - 27017:27017
+    env:
+      MONGO_URI: mongodb://127.0.0.1:27017
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Проверить структуру и границы изменений
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          echo "Изменённые файлы:"
+          git diff --name-only "origin/$BASE_REF...HEAD" | tee changed.txt
+          user="$AUTHOR"
+          dir="students/$user"
+          if [ ! -d "$dir" ]; then
+            echo "::error::Нет папки $dir. Имя папки должно совпадать с логином автора PR."
+            exit 1
+          fi
+          bad="$(grep -v "^$dir/" changed.txt || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::Изменения вне папки $dir:"
+            echo "$bad"
+            exit 1
+          fi
+          for f in practical.js variant.txt report.md; do
+            if [ ! -f "$dir/$f" ]; then
+              echo "::error::Не найден файл $dir/$f"
+              exit 1
+            fi
+          done
+          variant="$(sed '1s/^\xEF\xBB\xBF//' "$dir/variant.txt" | tr -d '[:space:]')"
+          case "$variant" in
+            1|2|3|4) ;;
+            *)
+              echo "::error::variant.txt должен содержать одно число от 1 до 4"
+              exit 1
+              ;;
+          esac
+          echo "USER_DIR=$dir" >> "$GITHUB_ENV"
+          echo "VARIANT=$variant" >> "$GITHUB_ENV"
+
+      - name: Проверить использование операций
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*use[[:space:]]' "$USER_DIR/practical.js"; then
+            echo "::error::Уберите команду use из practical.js: в скриптах mongosh она не работает, база задаётся строкой подключения"
+            exit 1
+          fi
+          for token in insertMany insertOne updateMany deleteMany upsert '$inc' '$push'; do
+            if ! grep -q -- "$token" "$USER_DIR/practical.js"; then
+              echo "::error::В practical.js не найдено: $token"
+              exit 1
+            fi
+          done
+
+      - name: Дождаться MongoDB
+        run: |
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/27017) 2>/dev/null; then
+              echo "MongoDB доступна"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::MongoDB не запустилась за отведённое время"
+          exit 1
+
+      - name: Выполнить practical.js
+        run: |
+          set -o pipefail
+          timeout 300 docker run --rm --network host \
+            -v "$PWD:/work" -w /work \
+            mongo:9 mongosh "$MONGO_URI/cinema" "$USER_DIR/practical.js"
+
+      - name: Проверить итоговое состояние
+        run: |
+          docker run --rm --network host \
+            -v "$PWD:/work" -w /work \
+            mongo:9 mongosh --quiet "$MONGO_URI" \
+            --eval "globalThis.VARIANT='$VARIANT'; globalThis.CHECK_USER='$USER_DIR'; load('/work/verify/check.js'); 0"
